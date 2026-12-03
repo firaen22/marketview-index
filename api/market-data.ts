@@ -118,6 +118,9 @@ const INDICES_TO_FETCH = [
   }
 ];
 
+/** A cacheable payload covers every symbol; the cron reuses this count. */
+export const EXPECTED_INDEX_COUNT = INDICES_TO_FETCH.length;
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   const { searchParams } = new URL(req.url, `http://${req.headers.host}`);
   const forceRefresh = searchParams.get('refresh') === 'true';
