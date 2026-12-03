@@ -227,7 +227,10 @@ async function readProjectorLastState(): Promise<ProjectorState | null> {
 async function enqueuePageCommand(command: PresentCommand) {
     const length = await redis!.rpush(PAGE_COMMANDS_KEY, JSON.stringify(command));
     if (typeof length === 'number' && length > PAGE_COMMANDS_MAX_QUEUE) {
-        await redis!.ltrim(PAGE_COMMANDS_KEY, length - PAGE_COMMANDS_MAX_QUEUE, -1);
+        // Negative start = "keep the newest N" even if the projector's ack
+        // LREMs entries between the RPUSH and this LTRIM; a positive start
+        // computed from the stale length would drop un-acked turns.
+        await redis!.ltrim(PAGE_COMMANDS_KEY, -PAGE_COMMANDS_MAX_QUEUE, -1);
     }
     await redis!.expire(PAGE_COMMANDS_KEY, COMMAND_TTL_SECONDS);
 }
@@ -877,9 +880,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         // A slow NLU parse must not overwrite a command the presenter issued
         // AFTER this one (send → NIM takes seconds → presenter hits clear →
-        // the old send lands last and resurrects stale intent). issuedAt is
-        // server-stamped, so anything stored after this request arrived wins.
-        const command = buildPresentCommand(validation.intent, crypto.randomUUID(), Date.now());
+        // the old send lands last and resurrects stale intent). issuedAt is the
+        // server-stamped ARRIVAL time, like every other slot writer: stamping it
+        // after the NIM await made an older send that finished first look newer
+        // than a later send still parsing, which was then rejected as superseded.
+        const command = buildPresentCommand(validation.intent, crypto.randomUUID(), receivedAt);
         if (!await storeCommandIfFresh(command, receivedAt)) return json(res, 409, { error: 'superseded' });
         return json(res, 200, { success: true, command });
     } catch (error) {

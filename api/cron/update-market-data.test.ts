@@ -6,6 +6,7 @@ const redisState = vi.hoisted(() => ({
 const marketState = vi.hoisted(() => ({
     fetchAllIndices: vi.fn(),
     readLastGood: vi.fn(),
+    expectedCount: 1,
 }));
 
 vi.mock('../../lib/redis.js', () => ({
@@ -17,6 +18,9 @@ vi.mock('../market-data.js', () => ({
     CACHE_KEY: 'global_market_cache_yfinance_v2',
     LAST_GOOD_KEY: 'global_market_last_good_v2',
     LAST_GOOD_TTL_SECONDS: 7 * 24 * 3600,
+    get EXPECTED_INDEX_COUNT() {
+        return marketState.expectedCount;
+    },
     fetchAllIndices: marketState.fetchAllIndices,
     readLastGood: marketState.readLastGood,
     // Faithful-enough stand-in: cached rows for symbols missing from `fresh`
@@ -61,6 +65,7 @@ describe('update-market-data cron', () => {
         redisState.set.mockReset().mockResolvedValue('OK');
         marketState.fetchAllIndices.mockReset();
         marketState.readLastGood.mockReset().mockResolvedValue(null);
+        marketState.expectedCount = 1;
     });
 
     it.each([undefined, 'Bearer wrong-secret'])('rejects missing or wrong CRON_SECRET authorization (%s)', async authorization => {
@@ -112,6 +117,7 @@ describe('update-market-data cron', () => {
     it('carries a still-failing symbol from last_good into the pre-warmed cache', async () => {
         // This cron fires at 01:30, hours after the hourly cache expired, so it
         // was exactly where a failing symbol fell out of the morning payload.
+        marketState.expectedCount = 2;
         marketState.fetchAllIndices.mockResolvedValue([{ symbol: 'A' }]);
         marketState.readLastGood.mockImplementation(async (range: string) => (
             range === '1M' ? { data: [{ symbol: 'A' }, { symbol: 'B', price: 7 }] } : null
@@ -146,6 +152,29 @@ describe('update-market-data cron', () => {
             'global_market_cache_yfinance_v2_3M',
             expect.anything(),
             expect.anything(),
+        );
+    });
+
+    it('does not cache a payload missing a symbol that last_good cannot carry', async () => {
+        // A symbol with neither quote nor chart is dropped, not estimated, so
+        // only a count check stops the hole being cached for an hour.
+        marketState.expectedCount = 2;
+        marketState.fetchAllIndices.mockImplementation(async (range: string) => (
+            range === '1M' ? [{ symbol: 'A' }] : [{ symbol: 'A' }, { symbol: 'B' }]
+        ));
+
+        const res = await call('Bearer cron-secret');
+
+        expect(res.statusCode).toBe(200);
+        expect(res.body.success).toBe(false);
+        expect(res.body.results['1M']).toMatchObject({ success: false });
+        expect(res.body.results['1M'].error).toMatch(/incomplete \(1\/2\)/);
+        expect(hourlyWrites()).toHaveLength(3);
+        expect(redisState.set).not.toHaveBeenCalledWith(
+            'global_market_cache_yfinance_v2_1M', expect.anything(), expect.anything(),
+        );
+        expect(redisState.set).not.toHaveBeenCalledWith(
+            'global_market_last_good_v2_1M', expect.anything(), expect.anything(),
         );
     });
 });

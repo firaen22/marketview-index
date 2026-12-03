@@ -703,7 +703,9 @@ describe('present-command API handler', () => {
         const res = await call(authPost({ action: 'page', direction: 'next' }));
 
         expect(res.statusCode).toBe(200);
-        expect(redisState.current.ltrim).toHaveBeenCalledWith('present:pagecmd:v1', 1, -1);
+        // Negative start keeps the newest 40 even if acks shrank the list
+        // between RPUSH and LTRIM (a positive index from the stale length won't).
+        expect(redisState.current.ltrim).toHaveBeenCalledWith('present:pagecmd:v1', -40, -1);
 
         redisState.current.ltrim.mockClear();
         redisState.current.rpush.mockResolvedValue(40);
@@ -728,6 +730,51 @@ describe('present-command API handler', () => {
         expect(res.statusCode).toBe(409);
         expect(res.body).toEqual({ error: 'superseded' });
         expect(redisState.current.set).not.toHaveBeenCalledWith('present:cmd:v1', expect.anything(), expect.anything());
+    });
+
+    it('a later NIM-parsed send wins over an earlier one that finished parsing first', async () => {
+        let now = 1000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        let resolveA!: (v: string) => void;
+        let resolveB!: (v: string) => void;
+        nimState.callNim
+            .mockImplementationOnce(() => new Promise<string>(r => { resolveA = r; }))
+            .mockImplementationOnce(() => new Promise<string>(r => { resolveB = r; }));
+
+        const pendingA = call(authPost({ action: 'send', text: 'mystery one', lang: 'en', catalog }));
+        now = 2000;
+        const pendingB = call(authPost({ action: 'send', text: 'mystery two', lang: 'en', catalog }));
+        await vi.waitFor(() => expect(nimState.callNim).toHaveBeenCalledTimes(2));
+
+        now = 6000;
+        resolveA(JSON.stringify({ kind: 'chart', symbols: ['^HSI'] }));
+        const resA = await pendingA;
+        now = 8000;
+        resolveB(JSON.stringify({ kind: 'chart', symbols: ['^GSPC'] }));
+        const resB = await pendingB;
+
+        expect(resA.statusCode).toBe(200);
+        expect(resB.statusCode).toBe(200);
+        expect(JSON.parse(redisState.current._mem.get('present:cmd:v1')).symbols).toEqual(['^GSPC']);
+    });
+
+    it('an earlier NIM-parsed send that finishes last is still superseded', async () => {
+        let now = 1000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        let resolveA!: (v: string) => void;
+        nimState.callNim.mockImplementationOnce(() => new Promise<string>(r => { resolveA = r; }));
+
+        const pendingA = call(authPost({ action: 'send', text: 'mystery one', lang: 'en', catalog }));
+        await vi.waitFor(() => expect(nimState.callNim).toHaveBeenCalledTimes(1));
+        now = 2000;
+        const resClear = await call(authPost({ action: 'clear' }));
+        now = 6000;
+        resolveA(JSON.stringify({ kind: 'chart', symbols: ['^HSI'] }));
+        const resA = await pendingA;
+
+        expect(resClear.statusCode).toBe(200);
+        expect(resA.statusCode).toBe(409);
+        expect(JSON.parse(redisState.current._mem.get('present:cmd:v1')).kind).toBe('clear');
     });
 
     it('returns pageCommands [] when the queue read itself fails', async () => {

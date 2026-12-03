@@ -1,7 +1,7 @@
 import { redis } from '../../lib/redis.js';
 import {
   fetchAllIndices, mergeCarriedForward, readLastGood,
-  CACHE_KEY, LAST_GOOD_KEY, LAST_GOOD_TTL_SECONDS,
+  CACHE_KEY, LAST_GOOD_KEY, LAST_GOOD_TTL_SECONDS, EXPECTED_INDEX_COUNT,
 } from '../market-data.js';
 
 // Deliberately a subset of VALID_RANGES: pre-warming all seven would multiply
@@ -41,6 +41,12 @@ export default async function handler(req: any, res: any) {
       // is already in Redis instead of overwriting it for an hour.
       if (data.some((item: any) => item.estimated === true)) {
         throw new Error('Market data contains estimated entries; not caching');
+      }
+      // Same completeness gate as api/market-data.ts: a symbol with neither
+      // quote nor chart (and nothing in last_good) is dropped, not estimated,
+      // so without this a payload with a hole would be cached for an hour.
+      if (data.length !== EXPECTED_INDEX_COUNT) {
+        throw new Error(`Market data incomplete (${data.length}/${EXPECTED_INDEX_COUNT}); not caching`);
       }
       const payload = {
         success: true,
